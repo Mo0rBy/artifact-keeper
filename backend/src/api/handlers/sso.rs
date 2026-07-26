@@ -481,6 +481,7 @@ async fn oidc_callback_inner(
 
     let username_claim = resolve_oidc_claim_name(attr, "username_claim", "preferred_username");
     let email_claim = resolve_oidc_claim_name(attr, "email_claim", "email");
+    let display_name_claim = resolve_oidc_claim_name(attr, "display_name_claim", "name");
     let group_claim_candidates = oidc_groups_claim_candidates(attr);
 
     let sub = claims["sub"]
@@ -496,7 +497,7 @@ async fn oidc_callback_inner(
         .unwrap_or(&sub)
         .to_string();
 
-    let display_name = claims["name"].as_str().map(|s| s.to_string());
+    let display_name = claims[display_name_claim].as_str().map(|s| s.to_string());
 
     let id_token_groups = extract_oidc_groups(&claims, &group_claim_candidates);
 

@@ -1517,6 +1517,7 @@ struct OidcEnvVars {
     redirect_uri: Option<String>,
     username_claim: Option<String>,
     email_claim: Option<String>,
+    name_claim: Option<String>,
     map_groups_to_groups: Option<String>,
     auto_create_users: Option<String>,
     pkce_enabled: Option<String>,
@@ -1536,6 +1537,7 @@ fn build_oidc_bootstrap_request(
         redirect_uri: std::env::var("OIDC_REDIRECT_URI").ok(),
         username_claim: std::env::var("OIDC_USERNAME_CLAIM").ok(),
         email_claim: std::env::var("OIDC_EMAIL_CLAIM").ok(),
+        name_claim: std::env::var("OIDC_NAME_CLAIM").ok(),
         map_groups_to_groups: std::env::var("OIDC_MAP_GROUPS_TO_GROUPS").ok(),
         auto_create_users: std::env::var("OIDC_AUTO_CREATE_USERS").ok(),
         pkce_enabled: std::env::var("OIDC_PKCE_ENABLED").ok(),
@@ -1578,6 +1580,17 @@ fn build_oidc_request_from_values(
     }
     if let Some(claim) = env.email_claim {
         attr_map.insert("email_claim".into(), serde_json::Value::String(claim));
+    }
+    // JSON key is `display_name_claim` (not `name_claim`) to match the
+    // attribute_mapping key the Admin UI already writes for this same setting
+    // (artifact-keeper-web #516); the env var is named OIDC_NAME_CLAIM to
+    // avoid confusion with OIDC_NAME, which sets the provider's login-button
+    // label rather than an ID-token claim name.
+    if let Some(claim) = env.name_claim {
+        attr_map.insert(
+            "display_name_claim".into(),
+            serde_json::Value::String(claim),
+        );
     }
 
     // Provider toggles configurable via env for GitOps/disconnected deploys
@@ -2518,6 +2531,36 @@ mod tests {
 
         let attr = req.attribute_mapping.unwrap();
         assert_eq!(attr["email_claim"], "mail");
+    }
+
+    #[test]
+    fn test_bootstrap_request_custom_name_claim() {
+        // OIDC_NAME_CLAIM maps to the `display_name_claim` attribute_mapping
+        // key — matching what the Admin UI already writes for this setting
+        // (artifact-keeper-web #516) — not `name_claim`.
+        let mut e = env(
+            Some("https://idp.example.com"),
+            Some("client"),
+            Some("secret"),
+        );
+        e.name_claim = Some("full_name".into());
+        let req = build_oidc_request_from_values(e).unwrap();
+
+        let attr = req.attribute_mapping.unwrap();
+        assert_eq!(attr["display_name_claim"], "full_name");
+    }
+
+    #[test]
+    fn test_bootstrap_request_no_name_claim() {
+        let req = build_oidc_request_from_values(env(
+            Some("https://idp.example.com"),
+            Some("client"),
+            Some("secret"),
+        ))
+        .unwrap();
+
+        let attr = req.attribute_mapping.unwrap();
+        assert!(attr.get("display_name_claim").is_none());
     }
 
     #[test]
