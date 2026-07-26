@@ -3237,6 +3237,223 @@ mod tests {
         ];
         assert!(find_enabled_provider_by_name("default", &providers).is_none());
     }
+
+    // -----------------------------------------------------------------------
+    // bootstrap_oidc_from_env (issue #2819) — real DB-backed lifecycle tests.
+    //
+    // Everything above this point tests pure logic. These tests instead call
+    // the actual `bootstrap_oidc_from_env` (not a mirror of its DB calls),
+    // driven by real env var mutation, against a throwaway Postgres. This is
+    // the only place that's possible from, since the function is private to
+    // this binary crate.
+    //
+    // Requires PostgreSQL with all migrations applied; skips cleanly when
+    // `DATABASE_URL` is unset (matching the `--ignored` convention). Env vars
+    // are process-global, so these MUST run single-threaded:
+    //
+    // ```sh
+    // DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+    //   cargo test --bin artifact-keeper bootstrap_oidc_from_env -- --ignored --test-threads=1
+    // ```
+    // -----------------------------------------------------------------------
+
+    async fn test_pool() -> Option<sqlx::PgPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .acquire_timeout(std::time::Duration::from_secs(30))
+            .connect(&url)
+            .await
+            .ok()
+    }
+
+    fn ensure_encryption_key() {
+        if std::env::var("SSO_ENCRYPTION_KEY").is_err() && std::env::var("JWT_SECRET").is_err() {
+            std::env::set_var(
+                "SSO_ENCRYPTION_KEY",
+                "test-sso-encryption-key-at-least-32-bytes-long",
+            );
+        }
+    }
+
+    fn clear_oidc_env() {
+        for key in [
+            "OIDC_ISSUER",
+            "OIDC_CLIENT_ID",
+            "OIDC_CLIENT_SECRET",
+            "OIDC_NAME",
+        ] {
+            std::env::remove_var(key);
+        }
+    }
+
+    async fn find_by_name(
+        pool: &sqlx::PgPool,
+        name: &str,
+    ) -> Option<artifact_keeper_backend::services::auth_config_service::OidcConfigResponse> {
+        use artifact_keeper_backend::services::auth_config_service::AuthConfigService;
+        AuthConfigService::list_oidc(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == name)
+    }
+
+    /// Full real lifecycle: unconfigured -> created -> updated in place ->
+    /// disabled when env vars are removed -> re-enabled when restored.
+    #[tokio::test]
+    #[ignore]
+    async fn test_bootstrap_oidc_from_env_full_lifecycle() {
+        use artifact_keeper_backend::services::auth_config_service::AuthConfigService;
+
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        ensure_encryption_key();
+        clear_oidc_env();
+
+        let name = format!("test-lifecycle-{}", uuid::Uuid::new_v4().as_simple());
+        std::env::set_var("OIDC_NAME", &name);
+        std::env::set_var("OIDC_ISSUER", "https://idp.test.local");
+        std::env::set_var("OIDC_CLIENT_ID", "client-a");
+        std::env::set_var("OIDC_CLIENT_SECRET", "secret-a");
+
+        // 1. First boot: env vars present -> provider created and enabled.
+        bootstrap_oidc_from_env(&pool).await.unwrap();
+        let created = find_by_name(&pool, &name)
+            .await
+            .expect("provider must be created");
+        assert!(created.is_enabled, "newly created provider must be enabled");
+        assert_eq!(created.issuer_url, "https://idp.test.local");
+
+        // 2. Second boot, issuer changed: reconciled in place (same id, no dupe).
+        std::env::set_var("OIDC_ISSUER", "https://idp2.test.local");
+        bootstrap_oidc_from_env(&pool).await.unwrap();
+        let updated = find_by_name(&pool, &name)
+            .await
+            .expect("provider must still exist");
+        assert_eq!(
+            updated.id, created.id,
+            "must reconcile in place, not duplicate"
+        );
+        assert_eq!(updated.issuer_url, "https://idp2.test.local");
+        assert!(updated.is_enabled);
+
+        // 3. Env vars removed -> provider disabled, not deleted.
+        clear_oidc_env();
+        std::env::set_var("OIDC_NAME", &name);
+        bootstrap_oidc_from_env(&pool).await.unwrap();
+        let disabled = find_by_name(&pool, &name)
+            .await
+            .expect("provider must still exist after env removal");
+        assert_eq!(disabled.id, created.id);
+        assert!(
+            !disabled.is_enabled,
+            "provider must be disabled when env vars are removed"
+        );
+
+        // 4. Env vars restored -> provider re-enabled.
+        std::env::set_var("OIDC_ISSUER", "https://idp2.test.local");
+        std::env::set_var("OIDC_CLIENT_ID", "client-a");
+        std::env::set_var("OIDC_CLIENT_SECRET", "secret-a");
+        bootstrap_oidc_from_env(&pool).await.unwrap();
+        let reenabled = find_by_name(&pool, &name)
+            .await
+            .expect("provider must still exist after restore");
+        assert_eq!(reenabled.id, created.id);
+        assert!(
+            reenabled.is_enabled,
+            "provider must be re-enabled once env vars return"
+        );
+
+        AuthConfigService::delete_oidc(&pool, created.id)
+            .await
+            .unwrap();
+        clear_oidc_env();
+    }
+
+    /// No OIDC_* ever set: bootstrap is a clean no-op, no provider created.
+    #[tokio::test]
+    #[ignore]
+    async fn test_bootstrap_oidc_from_env_noop_when_unconfigured() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        ensure_encryption_key();
+        clear_oidc_env();
+
+        let name = format!("test-noop-{}", uuid::Uuid::new_v4().as_simple());
+        std::env::set_var("OIDC_NAME", &name);
+
+        bootstrap_oidc_from_env(&pool).await.unwrap();
+
+        assert!(
+            find_by_name(&pool, &name).await.is_none(),
+            "no provider should be created when issuer/client_id/client_secret are unset"
+        );
+        clear_oidc_env();
+    }
+
+    /// A provider exists under a different name (e.g. created via the Admin
+    /// UI) and OIDC_NAME doesn't match it: bootstrap must skip rather than
+    /// create a duplicate, and must never touch the existing provider.
+    #[tokio::test]
+    #[ignore]
+    async fn test_bootstrap_oidc_from_env_skips_on_name_mismatch() {
+        use artifact_keeper_backend::services::auth_config_service::{
+            AuthConfigService, CreateOidcConfigRequest,
+        };
+
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        ensure_encryption_key();
+        clear_oidc_env();
+
+        let ui_name = format!("ui-created-{}", uuid::Uuid::new_v4().as_simple());
+        let ui_provider = AuthConfigService::create_oidc(
+            &pool,
+            CreateOidcConfigRequest {
+                name: ui_name.clone(),
+                issuer_url: "https://ui-idp.test.local".to_string(),
+                client_id: "ui-client".to_string(),
+                client_secret: "ui-secret".to_string(),
+                scopes: None,
+                attribute_mapping: None,
+                is_enabled: Some(true),
+                auto_create_users: Some(true),
+                pkce_enabled: None,
+                map_groups_to_groups: None,
+                allow_legacy_rsa_keys: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let env_name = format!("env-managed-{}", uuid::Uuid::new_v4().as_simple());
+        std::env::set_var("OIDC_NAME", &env_name);
+        std::env::set_var("OIDC_ISSUER", "https://idp.test.local");
+        std::env::set_var("OIDC_CLIENT_ID", "client-a");
+        std::env::set_var("OIDC_CLIENT_SECRET", "secret-a");
+
+        bootstrap_oidc_from_env(&pool).await.unwrap();
+
+        assert!(
+            find_by_name(&pool, &env_name).await.is_none(),
+            "no new provider should be created when a provider exists under a different name"
+        );
+        let ui_after = find_by_name(&pool, &ui_name)
+            .await
+            .expect("UI-created provider must be untouched");
+        assert_eq!(ui_after.id, ui_provider.id);
+        assert_eq!(ui_after.issuer_url, "https://ui-idp.test.local");
+        assert!(ui_after.is_enabled);
+
+        AuthConfigService::delete_oidc(&pool, ui_provider.id)
+            .await
+            .unwrap();
+        clear_oidc_env();
+    }
 }
 // warm cache benchmark
 // sqlx-cli benchmark

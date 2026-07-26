@@ -2631,6 +2631,24 @@ mod tests {
     }
 
     #[test]
+    fn test_claim_name_custom_display_name() {
+        let attr = serde_json::json!({ "display_name_claim": "full_name" });
+        assert_eq!(
+            resolve_oidc_claim_name(&attr, "display_name_claim", "name"),
+            "full_name"
+        );
+    }
+
+    #[test]
+    fn test_claim_name_default_display_name() {
+        let attr = serde_json::json!({});
+        assert_eq!(
+            resolve_oidc_claim_name(&attr, "display_name_claim", "name"),
+            "name"
+        );
+    }
+
+    #[test]
     fn test_claim_name_null_value_uses_default() {
         let attr = serde_json::json!({ "groups_claim": null });
         assert_eq!(
