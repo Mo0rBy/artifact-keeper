@@ -1433,15 +1433,35 @@ async fn init_peer_identity(db: &sqlx::PgPool, config: &Config) -> Result<uuid::
 ///
 /// The provider named by OIDC_NAME (default `default`) is reconciled on every
 /// boot. If providers already exist but none carries that name, bootstrap skips
-/// creation and warns rather than duplicating a pre-existing provider.
+/// creation and warns rather than duplicating a pre-existing provider.  If the
+/// required env vars are removed, any enabled env-managed provider is disabled
+/// so it stops appearing on the login page (issue #2819).
 async fn bootstrap_oidc_from_env(db: &sqlx::PgPool) -> Result<()> {
     use artifact_keeper_backend::services::auth_config_service::{
-        plan_provider_reconcile, AuthConfigService, ReconcileAction,
+        plan_provider_reconcile, AuthConfigService, ReconcileAction, ToggleRequest,
     };
+
+    let managed_name = std::env::var("OIDC_NAME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "default".to_string());
 
     let req = match build_oidc_bootstrap_request() {
         Some(r) => r,
-        None => return Ok(()),
+        None => {
+            let existing = AuthConfigService::list_oidc(db).await?;
+            if let Some(id) = oidc_provider_to_disable(&managed_name, &existing) {
+                AuthConfigService::toggle_oidc(db, id, ToggleRequest { enabled: false }).await?;
+                tracing::warn!(
+                    name = %managed_name,
+                    id = %id,
+                    "OIDC env vars are no longer set: disabled env-managed OIDC provider '{}' (id={}). \
+                     Re-set the OIDC_* env vars to re-enable it, or manage it via the admin UI.",
+                    managed_name, id
+                );
+            }
+            return Ok(());
+        }
     };
 
     // Reconcile the env-managed provider (matched by name) on every boot so
@@ -1584,6 +1604,35 @@ fn build_oidc_request_from_values(
         map_groups_to_groups,
         allow_legacy_rsa_keys: None,
     })
+}
+
+/// Core logic: given a slice of `(id, name, is_enabled)` provider tuples,
+/// return the ID of the one matching `managed_name` that is currently enabled.
+///
+/// Returns `Some(id)` only when the named provider exists and is enabled.
+/// An already-disabled provider is left untouched (no-op). Used by
+/// `oidc_provider_to_disable` (issue #2819).
+fn find_enabled_provider_by_name(
+    managed_name: &str,
+    providers: &[(uuid::Uuid, &str, bool)],
+) -> Option<uuid::Uuid> {
+    providers
+        .iter()
+        .find(|(_, name, enabled)| *name == managed_name && *enabled)
+        .map(|(id, _, _)| *id)
+}
+
+/// Returns the ID of the env-managed OIDC provider that should be disabled on
+/// boot because the required OIDC_* env vars are no longer set (issue #2819).
+fn oidc_provider_to_disable(
+    managed_name: &str,
+    existing: &[artifact_keeper_backend::services::auth_config_service::OidcConfigResponse],
+) -> Option<uuid::Uuid> {
+    let pairs: Vec<(uuid::Uuid, &str, bool)> = existing
+        .iter()
+        .map(|p| (p.id, p.name.as_str(), p.is_enabled))
+        .collect();
+    find_enabled_provider_by_name(managed_name, &pairs)
 }
 
 /// Bootstrap an LDAP provider from environment variables.  This lets operators
@@ -3073,6 +3122,77 @@ mod tests {
         assert!(req.bind_dn.is_none());
         assert!(req.bind_password.is_none());
         assert!(req.user_filter.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // find_enabled_provider_by_name (issue #2819 — env-removed disables DB row)
+    // -----------------------------------------------------------------------
+
+    fn pid(n: u128) -> uuid::Uuid {
+        uuid::Uuid::from_u128(n)
+    }
+
+    #[test]
+    fn test_find_enabled_provider_no_providers() {
+        assert!(find_enabled_provider_by_name("default", &[]).is_none());
+    }
+
+    #[test]
+    fn test_find_enabled_provider_exact_name_enabled() {
+        let id = pid(1);
+        let providers = [(id, "default", true)];
+        assert_eq!(
+            find_enabled_provider_by_name("default", &providers),
+            Some(id)
+        );
+    }
+
+    #[test]
+    fn test_find_enabled_provider_exact_name_already_disabled() {
+        // Already disabled — no action needed.
+        let providers = [(pid(1), "default", false)];
+        assert!(find_enabled_provider_by_name("default", &providers).is_none());
+    }
+
+    #[test]
+    fn test_find_enabled_provider_wrong_name() {
+        // Provider exists but has a different name (UI-created) — must not touch it.
+        let providers = [(pid(1), "Corporate SSO", true)];
+        assert!(find_enabled_provider_by_name("default", &providers).is_none());
+    }
+
+    #[test]
+    fn test_find_enabled_provider_custom_managed_name() {
+        let id = pid(42);
+        let providers = [(pid(1), "other", true), (id, "my-provider", true)];
+        assert_eq!(
+            find_enabled_provider_by_name("my-provider", &providers),
+            Some(id)
+        );
+    }
+
+    #[test]
+    fn test_find_enabled_provider_multiple_only_matches_enabled() {
+        let enabled_id = pid(2);
+        let providers = [
+            (pid(1), "default", false), // disabled — skip
+            (enabled_id, "default", true),
+        ];
+        assert_eq!(
+            find_enabled_provider_by_name("default", &providers),
+            Some(enabled_id)
+        );
+    }
+
+    #[test]
+    fn test_find_enabled_provider_ui_created_not_affected() {
+        // Multiple UI-created providers but none matches the managed name.
+        let providers = [
+            (pid(1), "Google", true),
+            (pid(2), "Okta", true),
+            (pid(3), "Azure", false),
+        ];
+        assert!(find_enabled_provider_by_name("default", &providers).is_none());
     }
 }
 // warm cache benchmark
